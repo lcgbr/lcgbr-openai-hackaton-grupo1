@@ -41,6 +41,8 @@ test("renderiza a experiência da Memória de Balcão no servidor", async () => 
   assert.match(html, /<span>pedidos<\/span><strong>48<\/strong>/i);
   assert.match(html, /Cardápio com disponibilidade infinita/i);
   assert.match(html, /Analisar com IA/i);
+  assert.match(html, /Fila de aprovação/i);
+  assert.match(html, /Contexto enviado para personalização/i);
   assert.match(html, /Aprovar e (?:agendar no Telegram|enviar agora)/i);
   assert.match(html, /aria-label="Navegação principal"/i);
 

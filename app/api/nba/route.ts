@@ -30,6 +30,8 @@ type UiRecommendation = {
   timing: "NOW" | "NEXT_EXPECTED_WINDOW" | "LATER";
   totalCents: number | null;
   mode: "openai" | "fallback";
+  status: "PENDING_APPROVAL";
+  contextUsed: Array<"PROFILE" | "PURCHASE_HISTORY" | "RECENT_EVENTS" | "ENGAGEMENT">;
 };
 
 type AnalysisResult = {
@@ -204,6 +206,8 @@ function toUiRecommendation(
       timing: decision.timing,
       totalCents: safeMessage?.totalCents ?? null,
       mode: generated.metadata.source === "openai" ? "openai" : "fallback",
+      status: "PENDING_APPROVAL",
+      contextUsed: ["PROFILE", "PURCHASE_HISTORY", "RECENT_EVENTS", "ENGAGEMENT"],
     },
     usage: generated.metadata.usage,
     model: generated.metadata.model,

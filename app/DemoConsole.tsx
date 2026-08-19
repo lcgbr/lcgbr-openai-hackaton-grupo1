@@ -47,6 +47,8 @@ type Recommendation = {
   suggestedDispatchAt?: string | null;
   totalCents?: number | null;
   mode?: "openai" | "fallback";
+  status?: "PENDING_APPROVAL";
+  contextUsed?: Array<"PROFILE" | "PURCHASE_HISTORY" | "RECENT_EVENTS" | "ENGAGEMENT">;
 };
 
 type MessageSchedule = {
@@ -195,6 +197,8 @@ const initialRecommendation: Recommendation = {
   timing: "NOW",
   totalCents: 8100,
   mode: "fallback",
+  status: "PENDING_APPROVAL",
+  contextUsed: ["PROFILE", "PURCHASE_HISTORY", "RECENT_EVENTS", "ENGAGEMENT"],
 };
 
 const initialAudit = [
@@ -293,7 +297,12 @@ export function DemoConsole() {
   const [selectedId, setSelectedId] = useState(customers[0].id);
   const [runState, setRunState] = useState<RunState>("idle");
   const [recommendation, setRecommendation] = useState(initialRecommendation);
-  const [sent, setSent] = useState(false);
+  const [recommendations, setRecommendations] = useState<Recommendation[]>([
+    initialRecommendation,
+  ]);
+  const [sentRecommendationIds, setSentRecommendationIds] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [deliveryMode, setDeliveryMode] = useState<DeliveryMode>("scheduled");
   const [scheduledForInput, setScheduledForInput] = useState(() => suggestedScheduleInput(initialRecommendation));
   const [minimumScheduleInput] = useState(() => toSaoPauloInput(new Date(Date.now() + 300_000)));
@@ -310,8 +319,21 @@ export function DemoConsole() {
   const selectedMenu = useMemo(() => menu.filter((item) => recommendation.productIds.includes(item.id)), [recommendation]);
   const confirmed = Boolean(confirmedOrder);
   const recommendationSchedule = schedules.find(
-    (schedule) => schedule.recommendationId === recommendation.id && schedule.status === "SCHEDULED",
+    (schedule) =>
+      schedule.recommendationId === recommendation.id &&
+      schedule.status === "SCHEDULED",
   );
+  const sent = sentRecommendationIds.has(recommendation.id);
+  const pendingApprovalCount = recommendations.filter(
+    (item) =>
+      item.actionType !== "NO_ACTION" &&
+      !sentRecommendationIds.has(item.id) &&
+      !schedules.some(
+        (schedule) =>
+          schedule.recommendationId === item.id &&
+          (schedule.status === "SCHEDULED" || schedule.status === "SENDING" || schedule.status === "SENT"),
+      ),
+  ).length;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -338,10 +360,42 @@ export function DemoConsole() {
     setAudit((current) => [{ time, title, detail }, ...current]);
   };
 
+  function selectRecommendation(next: Recommendation) {
+    setRecommendation(next);
+    setSelectedId(next.customerId);
+    setDeliveryMode("scheduled");
+    setScheduledForInput(suggestedScheduleInput(next));
+    setScheduleState("idle");
+    setConfirmedOrder(null);
+    setNotice(null);
+  }
+
+  function selectCustomer(customerId: string) {
+    setSelectedId(customerId);
+    const matchingRecommendation = recommendations.find(
+      (item) => item.customerId === customerId,
+    );
+    if (matchingRecommendation) selectRecommendation(matchingRecommendation);
+  }
+
+  function recommendationApprovalState(item: Recommendation) {
+    if (item.actionType === "NO_ACTION") {
+      return { label: "Sem ação", className: "no-action" };
+    }
+    if (sentRecommendationIds.has(item.id)) {
+      return { label: "Enviada", className: "sent" };
+    }
+    const schedule = schedules.find(
+      (candidate) => candidate.recommendationId === item.id,
+    );
+    if (schedule) return schedulePresentation(schedule);
+    return { label: "Pendente", className: "pending" };
+  }
+
   async function runNba() {
     setRunState("running");
     setNotice(null);
-    setSent(false);
+    setSentRecommendationIds(new Set());
     setDeliveryMode("scheduled");
     setScheduleState("idle");
     setConfirmedOrder(null);
@@ -353,11 +407,15 @@ export function DemoConsole() {
       });
       const payload = (await response.json()) as { recommendations?: Recommendation[]; recommendation?: Recommendation; mode?: string; error?: string };
       if (!response.ok) throw new Error(payload.error ?? "A análise não pôde ser concluída.");
-      const next = payload.recommendation ?? payload.recommendations?.[0];
+      const generatedRecommendations = payload.recommendations?.length
+        ? payload.recommendations
+        : payload.recommendation
+          ? [payload.recommendation]
+          : [];
+      const next = generatedRecommendations[0];
       if (next) {
-        setRecommendation(next);
-        setSelectedId(next.customerId);
-        setScheduledForInput(suggestedScheduleInput(next));
+        setRecommendations(generatedRecommendations);
+        selectRecommendation(next);
       }
       setRunState("done");
       addAudit("NBA concluída pela IA", `${topN} clientes analisados · ${payload.mode === "openai" ? "OpenAI" : "modo de contingência"}`);
@@ -366,6 +424,7 @@ export function DemoConsole() {
       }
     } catch {
       setRecommendation(initialRecommendation);
+      setRecommendations([initialRecommendation]);
       setScheduledForInput(suggestedScheduleInput(initialRecommendation));
       setRunState("done");
       setNotice("A IA está indisponível; exibindo a última análise válida da demonstração.");
@@ -383,11 +442,10 @@ export function DemoConsole() {
       });
       const payload = (await response.json()) as { delivered?: boolean; simulated?: boolean; error?: string };
       if (!response.ok) throw new Error(payload.error ?? "Falha no canal");
-      setSent(true);
+      setSentRecommendationIds((current) => new Set(current).add(recommendation.id));
       addAudit(payload.simulated ? "Mensagem exibida no simulador" : "Mensagem entregue no Telegram", `${selected.name} · ${recommendation.actionType}`);
       if (payload.simulated) setNotice("Telegram ainda não vinculado. A jornada segue no simulador integrado.");
     } catch {
-      setSent(false);
       setNotice("A mensagem não foi enviada. Execute uma análise NBA válida e verifique a conexão do Telegram.");
       addAudit("Falha no envio ao Telegram", `${selected.name} · nenhuma mensagem entregue`);
     }
@@ -474,8 +532,9 @@ export function DemoConsole() {
   function resetDemo() {
     setRunState("idle");
     setRecommendation(initialRecommendation);
+    setRecommendations([initialRecommendation]);
     setSelectedId(customers[0].id);
-    setSent(false);
+    setSentRecommendationIds(new Set());
     setDeliveryMode("scheduled");
     setScheduledForInput(suggestedScheduleInput(initialRecommendation));
     setScheduleState("idle");
@@ -522,11 +581,40 @@ export function DemoConsole() {
             </section>
 
             <div className="opportunity-layout">
+              <section className="approval-queue panel" aria-label="Recomendações aguardando aprovação">
+                <div className="approval-queue-heading">
+                  <div><p className="eyebrow">Fila de aprovação</p><h2>Revise antes de falar com o cliente</h2></div>
+                  <span>{pendingApprovalCount} pendente{pendingApprovalCount === 1 ? "" : "s"}</span>
+                </div>
+                <div className="approval-list">
+                  {recommendations.map((item) => {
+                    const customer = customers.find((candidate) => candidate.id === item.customerId);
+                    const state = recommendationApprovalState(item);
+                    return (
+                      <button
+                        type="button"
+                        key={item.id}
+                        className={`approval-item ${recommendation.id === item.id ? "selected" : ""}`}
+                        onClick={() => selectRecommendation(item)}
+                        aria-pressed={recommendation.id === item.id}
+                      >
+                        <span className="avatar">{customer?.initials ?? "?"}</span>
+                        <span className="approval-copy">
+                          <strong>{customer?.name ?? item.customerId}</strong>
+                          <small>{item.title}</small>
+                        </span>
+                        <b className={state.className}>{state.label}</b>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+
               <section className="ranking-panel panel">
                 <div className="panel-title"><div><p className="eyebrow">Engagement score</p><h2>Clientes priorizados</h2></div><span>Top {topN}</span></div>
                 <div className="ranking-list">
                   {customers.slice(0, topN).map((customer, index) => (
-                    <button type="button" key={customer.id} className={`ranking-row ${selected.id === customer.id ? "selected" : ""}`} onClick={() => setSelectedId(customer.id)}>
+                    <button type="button" key={customer.id} className={`ranking-row ${selected.id === customer.id ? "selected" : ""}`} onClick={() => selectCustomer(customer.id)}>
                       <span className="rank">{index + 1}</span><span className="avatar">{customer.initials}</span><span className="customer-copy"><strong>{customer.name}</strong><small>{customer.orders} pedidos · {customer.lastOrder}</small></span><span className="mini-score">{customer.score}</span>
                     </button>
                   ))}
@@ -545,6 +633,10 @@ export function DemoConsole() {
               <section className="recommendation-panel panel">
                 <div className="ai-heading"><span className="ai-orb">✦</span><div><p className="eyebrow">NBA escolhida pela IA</p><h2>{recommendation.title}</h2></div><span className={`source-pill ${recommendation.mode === "openai" ? "real" : ""}`}>{recommendation.mode === "openai" ? "OpenAI" : "Demo"}</span></div>
                 <p className="rationale">{recommendation.rationale}</p>
+                <div className="context-disclosure">
+                  <span>IA</span>
+                  <p><strong>Contexto enviado para personalização</strong>Perfil, preferências, score, histórico de compras e eventos recentes deste cliente.</p>
+                </div>
                 <div className="evidence-stack"><p className="eyebrow">Evidências utilizadas</p>{recommendation.evidence.map((item) => <span key={item}>✓ {item}</span>)}</div>
                 <div className="delivery-planner">
                   <div className="delivery-planner-heading"><div><p className="eyebrow">Execução da NBA</p><strong>Quando disparar a mensagem?</strong></div><span>{DEMO_TIMEZONE}</span></div>
@@ -591,7 +683,7 @@ export function DemoConsole() {
 
         {tab === "customers" && (
           <section className="customer-browser">
-            <div className="customer-grid-list">{customers.map((customer) => <button key={customer.id} type="button" className={selected.id === customer.id ? "active" : ""} onClick={() => setSelectedId(customer.id)}><span className="avatar">{customer.initials}</span><div><strong>{customer.name}</strong><small>{customer.orders} pedidos · score {customer.score}</small></div><span>›</span></button>)}</div>
+            <div className="customer-grid-list">{customers.map((customer) => <button key={customer.id} type="button" className={selected.id === customer.id ? "active" : ""} onClick={() => selectCustomer(customer.id)}><span className="avatar">{customer.initials}</span><div><strong>{customer.name}</strong><small>{customer.orders} pedidos · score {customer.score}</small></div><span>›</span></button>)}</div>
             <div className="customer-detail panel"><div className="customer-hero"><span className="avatar large">{selected.initials}</span><div><p className="eyebrow">Memória verificável</p><h2>{selected.name}</h2><small>{selected.id}</small></div></div><div className="memory-fact"><span>Padrão derivado</span><strong>{selected.regularity}</strong><small>Calculado a partir do histórico de pedidos</small></div><div className="timeline"><Timeline title="Pedido realizado" detail={selected.habitualOrder} time={selected.lastOrder} /><Timeline title="Preferência confirmada" detail={`Pagamento por ${selected.payment}`} time="há 21 dias" /><Timeline title="Endereço utilizado" detail={selected.address} time="há 28 dias" /></div></div>
           </section>
         )}
