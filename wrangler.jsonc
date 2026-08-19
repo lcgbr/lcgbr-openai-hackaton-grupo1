@@ -3,6 +3,9 @@
   "name": "memoria-de-balcao",
   "main": "worker/index.ts",
   "compatibility_date": "2026-05-15",
+  "triggers": {
+    "crons": ["* * * * *"]
+  },
   "d1_databases": [
     {
       "binding": "DB",

@@ -1,4 +1,4 @@
-import { count, desc, eq, inArray } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, like, lte, sql } from "drizzle-orm";
 
 import { getDb } from "../../db";
 import {
@@ -7,7 +7,9 @@ import {
   customers,
   engagementSnapshots,
   events,
+  integrationCursors,
   menuItems,
+  messageSchedules,
   nbaRuns,
   orderItems,
   orders,
@@ -21,6 +23,7 @@ import type {
   EngagementSnapshotRow,
   EventRow,
   MenuItemRow,
+  MessageScheduleRow,
   NbaRunRow,
   OrderItemRow,
   OrderRow,
@@ -41,6 +44,12 @@ import {
 
 export type AppDatabase = ReturnType<typeof getDb>;
 export type NbaTiming = "NOW" | "NEXT_EXPECTED_WINDOW" | "LATER";
+export type MessageScheduleStatus =
+  | "SCHEDULED"
+  | "SENDING"
+  | "SENT"
+  | "FAILED"
+  | "CANCELLED";
 
 // Local D1/SQLite builds can enforce a low bound-variable limit. Eight rows
 // keeps even the widest table comfortably below it.
@@ -516,6 +525,426 @@ export async function approveRecommendation(
     },
     database,
   );
+  return saved;
+}
+
+export interface CreateMessageScheduleInput {
+  id?: string;
+  recommendationId: string;
+  scheduledFor: string;
+  timezone: string;
+}
+
+/**
+ * Persists a delivery using only the canonical recommendation stored in D1.
+ * The stable id supplied by the scheduling service makes retries idempotent.
+ */
+export async function createMessageSchedule(
+  input: CreateMessageScheduleInput,
+  database: AppDatabase = getDb(),
+): Promise<MessageScheduleRow> {
+  const [recommendation] = await database
+    .select()
+    .from(recommendations)
+    .where(eq(recommendations.id, input.recommendationId))
+    .limit(1);
+  if (!recommendation) {
+    throw new Error(`Recomendação inexistente: ${input.recommendationId}`);
+  }
+  if (recommendation.actionType === "NO_ACTION") {
+    throw new Error("Uma recomendação NO_ACTION não pode ser agendada");
+  }
+
+  const canonicalMessage = recommendation.message?.trim();
+  if (!canonicalMessage) {
+    throw new Error("A recomendação não contém mensagem canônica");
+  }
+
+  const timestamp = nowIso();
+  const id = input.id ?? createId("schedule");
+  const row = {
+    id,
+    recommendationId: recommendation.id,
+    customerId: recommendation.customerId,
+    channel: "TELEGRAM",
+    scheduledFor: input.scheduledFor,
+    timezone: input.timezone,
+    status: "SCHEDULED" satisfies MessageScheduleStatus,
+    messageSnapshot: canonicalMessage,
+    attempts: 0,
+    lastError: null,
+    sentMessageId: null,
+    sentAt: null,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  };
+
+  const [inserted] = await database
+    .insert(messageSchedules)
+    .values(row)
+    .onConflictDoNothing()
+    .returning();
+  if (!inserted) {
+    const [existing] = await database
+      .select()
+      .from(messageSchedules)
+      .where(eq(messageSchedules.id, id))
+      .limit(1);
+    if (
+      !existing ||
+      existing.recommendationId !== row.recommendationId ||
+      existing.scheduledFor !== row.scheduledFor ||
+      existing.timezone !== row.timezone
+    ) {
+      throw new Error("Conflito ao criar agendamento idempotente");
+    }
+    return existing;
+  }
+
+  await database
+    .update(recommendations)
+    .set({ status: "APPROVED", updatedAt: timestamp })
+    .where(eq(recommendations.id, recommendation.id));
+  await recordAuditEvent(
+    {
+      id: `audit-schedule-created-${id}`,
+      action: "MESSAGE_SCHEDULED",
+      actorType: "ESTABLISHMENT",
+      actorId: "establishment-demo",
+      entityType: "MESSAGE_SCHEDULE",
+      entityId: id,
+      metadata: {
+        recommendationId: recommendation.id,
+        customerId: recommendation.customerId,
+        channel: row.channel,
+        scheduledFor: row.scheduledFor,
+        timezone: row.timezone,
+      },
+      occurredAt: timestamp,
+    },
+    database,
+  );
+  return inserted;
+}
+
+export async function listMessageSchedules(
+  limit = 100,
+  database: AppDatabase = getDb(),
+): Promise<MessageScheduleRow[]> {
+  return database
+    .select()
+    .from(messageSchedules)
+    .orderBy(desc(messageSchedules.createdAt))
+    .limit(limit);
+}
+
+export async function cancelMessageSchedule(
+  scheduleId: string,
+  database: AppDatabase = getDb(),
+): Promise<MessageScheduleRow> {
+  const timestamp = nowIso();
+  const [saved] = await database
+    .update(messageSchedules)
+    .set({ status: "CANCELLED", updatedAt: timestamp })
+    .where(
+      and(
+        eq(messageSchedules.id, scheduleId),
+        eq(messageSchedules.status, "SCHEDULED"),
+      ),
+    )
+    .returning();
+  if (!saved) {
+    throw new Error(`Agendamento inexistente ou não cancelável: ${scheduleId}`);
+  }
+  await recordAuditEvent(
+    {
+      id: `audit-schedule-cancelled-${scheduleId}`,
+      action: "MESSAGE_SCHEDULE_CANCELLED",
+      actorType: "ESTABLISHMENT",
+      actorId: "establishment-demo",
+      entityType: "MESSAGE_SCHEDULE",
+      entityId: scheduleId,
+      occurredAt: timestamp,
+    },
+    database,
+  );
+  return saved;
+}
+
+/**
+ * Claims due rows with a compare-and-set update. Concurrent dispatchers can
+ * list the same rows, but only one can transition each row to SENDING.
+ */
+export async function claimDueMessageSchedules(
+  asOf: string,
+  limit = 20,
+  database: AppDatabase = getDb(),
+): Promise<MessageScheduleRow[]> {
+  const candidates = await database
+    .select({ id: messageSchedules.id })
+    .from(messageSchedules)
+    .where(
+      and(
+        eq(messageSchedules.status, "SCHEDULED"),
+        lte(messageSchedules.scheduledFor, asOf),
+      ),
+    )
+    .orderBy(asc(messageSchedules.scheduledFor))
+    .limit(limit);
+
+  const claimed: MessageScheduleRow[] = [];
+  for (const candidate of candidates) {
+    const [row] = await database
+      .update(messageSchedules)
+      .set({
+        status: "SENDING",
+        attempts: sql`${messageSchedules.attempts} + 1`,
+        lastError: null,
+        updatedAt: asOf,
+      })
+      .where(
+        and(
+          eq(messageSchedules.id, candidate.id),
+          eq(messageSchedules.status, "SCHEDULED"),
+        ),
+      )
+      .returning();
+    if (row) claimed.push(row);
+  }
+  return claimed;
+}
+
+export interface CanonicalScheduleDelivery {
+  schedule: MessageScheduleRow;
+  recommendationId: string;
+  customerId: string;
+  message: string;
+}
+
+/** Re-reads the recommendation at dispatch time; request bodies are never trusted. */
+export async function getCanonicalScheduleDelivery(
+  scheduleId: string,
+  database: AppDatabase = getDb(),
+): Promise<CanonicalScheduleDelivery> {
+  const [schedule] = await database
+    .select()
+    .from(messageSchedules)
+    .where(eq(messageSchedules.id, scheduleId))
+    .limit(1);
+  if (!schedule || schedule.status !== "SENDING") {
+    throw new Error(`Agendamento não está em envio: ${scheduleId}`);
+  }
+  const [recommendation] = await database
+    .select({
+      id: recommendations.id,
+      customerId: recommendations.customerId,
+      actionType: recommendations.actionType,
+      message: recommendations.message,
+    })
+    .from(recommendations)
+    .where(eq(recommendations.id, schedule.recommendationId))
+    .limit(1);
+  const message = recommendation?.message?.trim();
+  if (
+    !recommendation ||
+    recommendation.customerId !== schedule.customerId ||
+    recommendation.actionType === "NO_ACTION" ||
+    !message ||
+    message !== schedule.messageSnapshot
+  ) {
+    throw new Error("Recomendação canônica inválida para o agendamento");
+  }
+  return {
+    schedule,
+    recommendationId: recommendation.id,
+    customerId: recommendation.customerId,
+    message,
+  };
+}
+
+export async function markMessageScheduleSent(
+  scheduleId: string,
+  result: { sentMessageId: string; simulated: boolean },
+  database: AppDatabase = getDb(),
+): Promise<MessageScheduleRow> {
+  const timestamp = nowIso();
+  const [saved] = await database
+    .update(messageSchedules)
+    .set({
+      status: "SENT",
+      sentMessageId: result.sentMessageId,
+      sentAt: timestamp,
+      lastError: null,
+      updatedAt: timestamp,
+    })
+    .where(
+      and(
+        eq(messageSchedules.id, scheduleId),
+        eq(messageSchedules.status, "SENDING"),
+      ),
+    )
+    .returning();
+  if (!saved) throw new Error(`Agendamento não pôde ser concluído: ${scheduleId}`);
+  await recordAuditEvent(
+    {
+      id: `audit-schedule-sent-${scheduleId}`,
+      action: result.simulated ? "MESSAGE_DISPATCH_SIMULATED" : "MESSAGE_DISPATCHED",
+      actorType: "SYSTEM",
+      entityType: "MESSAGE_SCHEDULE",
+      entityId: scheduleId,
+      metadata: { sentMessageId: result.sentMessageId, simulated: result.simulated },
+      occurredAt: timestamp,
+    },
+    database,
+  );
+  return saved;
+}
+
+export async function markMessageScheduleFailed(
+  scheduleId: string,
+  error: string,
+  database: AppDatabase = getDb(),
+): Promise<MessageScheduleRow> {
+  const timestamp = nowIso();
+  const [saved] = await database
+    .update(messageSchedules)
+    .set({ status: "FAILED", lastError: error.slice(0, 500), updatedAt: timestamp })
+    .where(
+      and(
+        eq(messageSchedules.id, scheduleId),
+        eq(messageSchedules.status, "SENDING"),
+      ),
+    )
+    .returning();
+  if (!saved) throw new Error(`Falha de agendamento não pôde ser registrada: ${scheduleId}`);
+  await recordAuditEvent(
+    {
+      id: `audit-schedule-failed-${scheduleId}`,
+      action: "MESSAGE_DISPATCH_FAILED",
+      actorType: "SYSTEM",
+      entityType: "MESSAGE_SCHEDULE",
+      entityId: scheduleId,
+      metadata: { error: error.slice(0, 500) },
+      occurredAt: timestamp,
+    },
+    database,
+  );
+  return saved;
+}
+
+export async function linkLiveTelegramIdentity(
+  input: {
+    customerId: string;
+    externalUserId: string;
+    externalChatId: string;
+    username?: string | null;
+  },
+  database: AppDatabase = getDb(),
+) {
+  const timestamp = nowIso();
+  const row = {
+    id: `telegram-live-${input.externalUserId}`,
+    customerId: input.customerId,
+    channel: "TELEGRAM",
+    externalUserId: input.externalUserId,
+    externalChatId: input.externalChatId,
+    username: input.username ?? null,
+    linkedAt: timestamp,
+  };
+  const [saved] = await database
+    .insert(channelIdentities)
+    .values(row)
+    .onConflictDoUpdate({
+      target: [channelIdentities.channel, channelIdentities.externalUserId],
+      set: {
+        customerId: row.customerId,
+        externalChatId: row.externalChatId,
+        username: row.username,
+        linkedAt: timestamp,
+      },
+    })
+    .returning();
+  return saved;
+}
+
+/** Seed identities are excluded; only chats actually linked through Telegram qualify. */
+export async function getLiveTelegramChatIdForCustomer(
+  customerId: string,
+  database: AppDatabase = getDb(),
+): Promise<string | undefined> {
+  const [identity] = await database
+    .select({ externalChatId: channelIdentities.externalChatId })
+    .from(channelIdentities)
+    .where(
+      and(
+        eq(channelIdentities.customerId, customerId),
+        eq(channelIdentities.channel, "TELEGRAM"),
+        like(channelIdentities.id, "telegram-live-%"),
+      ),
+    )
+    .orderBy(desc(channelIdentities.linkedAt))
+    .limit(1);
+  return identity?.externalChatId;
+}
+
+export interface CanonicalRecommendationDelivery {
+  recommendationId: string;
+  customerId: string;
+  message: string;
+}
+
+/** Resolves an immediate delivery entirely from trusted D1 state. */
+export async function getCanonicalRecommendationDelivery(
+  recommendationId: string,
+  database: AppDatabase = getDb(),
+): Promise<CanonicalRecommendationDelivery> {
+  const [recommendation] = await database
+    .select({
+      id: recommendations.id,
+      customerId: recommendations.customerId,
+      actionType: recommendations.actionType,
+      message: recommendations.message,
+    })
+    .from(recommendations)
+    .where(eq(recommendations.id, recommendationId))
+    .limit(1);
+  const message = recommendation?.message?.trim();
+  if (!recommendation || recommendation.actionType === "NO_ACTION" || !message) {
+    throw new Error(`Recomendação não enviável: ${recommendationId}`);
+  }
+  return {
+    recommendationId: recommendation.id,
+    customerId: recommendation.customerId,
+    message,
+  };
+}
+
+export async function getIntegrationCursor(
+  key: string,
+  database: AppDatabase = getDb(),
+): Promise<string | undefined> {
+  const [cursor] = await database
+    .select({ value: integrationCursors.value })
+    .from(integrationCursors)
+    .where(eq(integrationCursors.key, key))
+    .limit(1);
+  return cursor?.value;
+}
+
+export async function setIntegrationCursor(
+  key: string,
+  value: string,
+  database: AppDatabase = getDb(),
+) {
+  const timestamp = nowIso();
+  const [saved] = await database
+    .insert(integrationCursors)
+    .values({ key, value, updatedAt: timestamp })
+    .onConflictDoUpdate({
+      target: integrationCursors.key,
+      set: { value, updatedAt: timestamp },
+    })
+    .returning();
   return saved;
 }
 

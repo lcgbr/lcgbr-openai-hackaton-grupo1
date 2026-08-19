@@ -11,6 +11,7 @@ export function createDemoTelegramApplication(): TelegramApplication {
     async onStart({ message, demoCustomerKey }) {
       if (demoCustomerKey === "herman") {
         linkedHermanChats.add(message.chat.id);
+        await persistHermanTelegramLink(message);
         return {
           replies: [
             {
@@ -132,6 +133,27 @@ export function createDemoTelegramApplication(): TelegramApplication {
       }
     },
   };
+}
+
+async function persistHermanTelegramLink(
+  message: Parameters<NonNullable<TelegramApplication["onStart"]>>[0]["message"],
+) {
+  try {
+    const { ensureDemoSeeded, linkLiveTelegramIdentity } = await import(
+      "@/lib/data/d1-repository"
+    );
+    await ensureDemoSeeded();
+    await linkLiveTelegramIdentity({
+      customerId: HERMAN_ID,
+      externalUserId: String(message.from?.id ?? message.chat.id),
+      externalChatId: String(message.chat.id),
+      username: message.from?.username ?? message.chat.username ?? null,
+    });
+  } catch (error) {
+    // Linking must never prevent Telegram from acknowledging /start. The user
+    // can retry once D1 is available.
+    console.warn("Telegram demo chat link not persisted", error);
+  }
 }
 
 async function persistHermanReactiveRecommendation() {

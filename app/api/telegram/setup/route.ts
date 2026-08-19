@@ -5,6 +5,7 @@ import {
 } from "@/lib/telegram";
 
 type SetupPayload = {
+  mode?: "polling" | "webhook";
   url?: string;
   dropPendingUpdates?: boolean;
   maxConnections?: number;
@@ -24,6 +25,23 @@ export async function POST(request: Request) {
     payload = (await request.json()) as SetupPayload;
   } catch {
     payload = {};
+  }
+
+  const mode = payload.mode ?? config.updateMode;
+  if (mode === "polling") {
+    try {
+      const client = new TelegramBotClient(config.botToken);
+      await client.deleteWebhook(payload.dropPendingUpdates ?? false);
+      return Response.json({ ok: true, mode: "polling", webhookUrl: null });
+    } catch (error) {
+      return telegramSetupError(error);
+    }
+  }
+
+  if (!config.webhookSecret) {
+    return configurationError(
+      "TELEGRAM_WEBHOOK_SECRET is required when mode is webhook",
+    );
   }
 
   const webhookUrl = payload.url?.trim() || config.webhookUrl;
@@ -60,7 +78,7 @@ export async function POST(request: Request) {
       allowed_updates: ["message", "callback_query"],
     });
 
-    return Response.json({ ok: true, webhookUrl });
+    return Response.json({ ok: true, mode: "webhook", webhookUrl });
   } catch (error) {
     return telegramSetupError(error);
   }

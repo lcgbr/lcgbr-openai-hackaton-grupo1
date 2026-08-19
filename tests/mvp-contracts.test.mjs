@@ -241,7 +241,11 @@ test("o Telegram mantém destino e segredos no servidor", () => {
     "utf8",
   );
 
-  assert.match(sendRoute, /chat_id:\s*config\.demoChatId/);
+  assert.match(sendRoute, /getCanonicalRecommendationDelivery/);
+  assert.match(sendRoute, /getLiveTelegramChatIdForCustomer/);
+  assert.match(sendRoute, /delivery\.linkedChatId\s*\?\?\s*config\.demoChatId/);
+  assert.match(sendRoute, /text:\s*delivery\.message/);
+  assert.doesNotMatch(sendRoute, /payload\.recommendation\.message/);
   assert.match(sendRoute, /callback_data:\s*`confirm:/);
   assert.match(sendRoute, /simulated:\s*true/);
   assert.match(webhook, /x-telegram-bot-api-secret-token/i);

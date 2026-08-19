@@ -5,6 +5,7 @@ import handler from "vinext/server/app-router-entry";
 interface Env {
   ASSETS: Fetcher;
   DB: D1Database;
+  SCHEDULER_SECRET?: string;
   IMAGES: {
     input(stream: ReadableStream): {
       transform(options: Record<string, unknown>): {
@@ -17,6 +18,12 @@ interface Env {
 interface ExecutionContext {
   waitUntil(promise: Promise<unknown>): void;
   passThroughOnException(): void;
+}
+
+interface ScheduledControllerLike {
+  scheduledTime: number;
+  cron: string;
+  noRetry?(): void;
 }
 
 // Image security config. SVG sources with .svg extension auto-skip the
@@ -41,6 +48,42 @@ const worker = {
     }
 
     return handler.fetch(request, env, ctx);
+  },
+
+  async scheduled(
+    _controller: ScheduledControllerLike,
+    env: Env,
+    ctx: ExecutionContext,
+  ): Promise<void> {
+    if (!env.SCHEDULER_SECRET) {
+      console.error("Scheduled cycle skipped: SCHEDULER_SECRET is not configured");
+      return;
+    }
+
+    const headers = {
+      authorization: `Bearer ${env.SCHEDULER_SECRET}`,
+      "content-type": "application/json",
+    };
+    const failures: string[] = [];
+
+    // Poll first so a pending /start can link the chat before a due NBA is
+    // dispatched in this same minute.
+    for (const path of ["/api/telegram/poll", "/api/schedules/dispatch"]) {
+      const response = await handler.fetch(
+        new Request(`https://scheduled.internal${path}`, {
+          method: "POST",
+          headers,
+          body: "{}",
+        }),
+        env,
+        ctx,
+      );
+      if (!response.ok) failures.push(`${path}:${response.status}`);
+    }
+
+    if (failures.length > 0) {
+      throw new Error(`Scheduled cycle failed (${failures.join(", ")})`);
+    }
   },
 };
 

@@ -418,7 +418,9 @@ const ORDER_BLUEPRINTS: OrderBlueprint[] = [
   ...["2026-07-24", "2026-07-31", "2026-08-07", "2026-08-14"].map(
     (date): OrderBlueprint => ({
       customerId: "cust-herman",
-      placedAt: `${date}T22:10:00.000Z`,
+      // 20h10 em São Paulo: a recomendação pode chegar antes do hábito,
+      // sem esperar o cliente iniciar o pedido da sexta-feira.
+      placedAt: `${date}T23:10:00.000Z`,
       items: [
         half("pizza-portuguesa-g", { remove: ["cebola"] }),
         half("pizza-siciliana-g"),

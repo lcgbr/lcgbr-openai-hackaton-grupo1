@@ -41,7 +41,7 @@ test("renderiza a experiência da Memória de Balcão no servidor", async () => 
   assert.match(html, /<span>pedidos<\/span><strong>48<\/strong>/i);
   assert.match(html, /Cardápio com disponibilidade infinita/i);
   assert.match(html, /Analisar com IA/i);
-  assert.match(html, /Aprovar e enviar no Telegram/i);
+  assert.match(html, /Aprovar e (?:agendar no Telegram|enviar agora)/i);
   assert.match(html, /aria-label="Navegação principal"/i);
 
   assert.doesNotMatch(html, /Your site is taking shape|Building your site/i);
@@ -87,7 +87,7 @@ test("analisa somente a coorte solicitada e identifica a contingência", async (
   assert.equal(payload.usage.totalTokens, 0);
 });
 
-test("usa o simulador quando o Telegram não está configurado", async () => {
+test("não envia uma recomendação que não existe na fonte canônica", async () => {
   const response = await fetchApp("/api/telegram/send", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -98,11 +98,11 @@ test("usa o simulador quando o Telegram não está configurado", async () => {
       },
     }),
   });
-  assert.equal(response.status, 200);
+  assert.equal(response.status, 409);
   const payload = await response.json();
   assert.equal(payload.delivered, false);
-  assert.equal(payload.simulated, true);
-  assert.equal(payload.persistedApproval, false);
+  assert.equal(payload.simulated, false);
+  assert.equal(payload.error, "recommendation_unavailable");
 });
 
 test("não aceita payload arbitrário no endpoint de envio", async () => {

@@ -2,6 +2,7 @@ import type {
   TelegramAnswerCallbackQueryParams,
   TelegramApiResponse,
   TelegramSendMessageParams,
+  TelegramUpdate,
   TelegramUser,
   TelegramWebhookInfo,
 } from "./types";
@@ -37,6 +38,15 @@ export class TelegramBotClient {
 
   async sendMessage(params: TelegramSendMessageParams) {
     return this.call<TelegramMessageResult>("sendMessage", params);
+  }
+
+  async getUpdates(params: {
+    offset?: number;
+    limit?: number;
+    timeout?: number;
+    allowed_updates?: Array<"message" | "callback_query">;
+  } = {}): Promise<TelegramUpdate[]> {
+    return this.call<TelegramUpdate[]>("getUpdates", params);
   }
 
   async answerCallbackQuery(params: TelegramAnswerCallbackQueryParams) {

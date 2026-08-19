@@ -13,6 +13,7 @@ export async function GET() {
       {
         ok: false,
         configured: false,
+        updateMode: config.updateMode,
         error: "TELEGRAM_BOT_TOKEN is not configured",
       },
       { status: 503, headers },
@@ -30,6 +31,7 @@ export async function GET() {
       {
         ok: true,
         configured: true,
+        updateMode: config.updateMode,
         bot: {
           id: bot.id,
           username: bot.username,
@@ -53,6 +55,7 @@ export async function GET() {
       {
         ok: false,
         configured: true,
+        updateMode: config.updateMode,
         error: "telegram_status_unavailable",
         detail:
           error instanceof TelegramApiError

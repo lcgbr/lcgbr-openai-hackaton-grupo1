@@ -4,6 +4,7 @@ export type TelegramEnvironment = {
   TELEGRAM_WEBHOOK_SECRET?: string;
   TELEGRAM_SETUP_SECRET?: string;
   TELEGRAM_DEMO_CHAT_ID?: string;
+  TELEGRAM_UPDATE_MODE?: string;
   TELEGRAM_WEBHOOK_URL?: string;
   APP_BASE_URL?: string;
 };
@@ -13,6 +14,7 @@ export type TelegramConfig = {
   webhookSecret?: string;
   setupSecret?: string;
   demoChatId?: string;
+  updateMode: "polling" | "webhook";
   webhookUrl?: string;
 };
 
@@ -26,12 +28,17 @@ export function getTelegramConfig(
 ): TelegramConfig {
   const explicitWebhookUrl = clean(environment.TELEGRAM_WEBHOOK_URL);
   const appBaseUrl = clean(environment.APP_BASE_URL);
+  const updateMode =
+    clean(environment.TELEGRAM_UPDATE_MODE)?.toLowerCase() === "webhook"
+      ? "webhook"
+      : "polling";
 
   return {
     botToken: clean(environment.TELEGRAM_BOT_TOKEN),
     webhookSecret: clean(environment.TELEGRAM_WEBHOOK_SECRET),
     setupSecret: clean(environment.TELEGRAM_SETUP_SECRET),
     demoChatId: clean(environment.TELEGRAM_DEMO_CHAT_ID),
+    updateMode,
     webhookUrl:
       explicitWebhookUrl ??
       (appBaseUrl

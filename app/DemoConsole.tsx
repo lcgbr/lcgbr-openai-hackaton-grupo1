@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   DEMO_CUSTOMERS,
   DEMO_ENGAGEMENT_SNAPSHOTS,
@@ -12,6 +12,9 @@ import { selectTopEngagedCustomers } from "@/lib/domain/scoring";
 
 type Tab = "opportunities" | "customers" | "menu" | "audit";
 type RunState = "idle" | "running" | "done" | "error";
+type DeliveryMode = "now" | "scheduled";
+type ScheduleState = "idle" | "saving" | "saved" | "error";
+type ScheduleStatus = "SCHEDULED" | "SENDING" | "SENT" | "FAILED" | "CANCELLED";
 
 type DemoCustomer = {
   id: string;
@@ -40,9 +43,27 @@ type Recommendation = {
   productIds: string[];
   targetOrderId?: string | null;
   timing?: "NOW" | "NEXT_EXPECTED_WINDOW" | "LATER";
+  suggestedSendAt?: string | null;
+  suggestedDispatchAt?: string | null;
   totalCents?: number | null;
   mode?: "openai" | "fallback";
 };
+
+type MessageSchedule = {
+  id: string;
+  recommendationId: string;
+  customerId?: string;
+  scheduledFor: string;
+  timezone: string;
+  status: ScheduleStatus;
+  message?: string;
+  createdAt?: string;
+  sentAt?: string | null;
+  sentMessageId?: string | null;
+  lastError?: string | null;
+};
+
+const DEMO_TIMEZONE = "America/Sao_Paulo";
 
 const staticCustomerFallback: DemoCustomer[] = [];
 
@@ -166,7 +187,7 @@ const initialRecommendation: Recommendation = {
   customerId: "cust-herman",
   actionType: "REPEAT_ORDER",
   title: "Antecipar o pedido habitual",
-  rationale: "Herman repetiu a mesma combinação em quatro sextas consecutivas, sempre entre 19h15 e 19h45.",
+  rationale: "Herman repetiu a mesma combinação em quatro sextas consecutivas, sempre por volta das 20h.",
   message: "Oi, Herman! Quer repetir ½ Portuguesa G sem cebola, ½ Siciliana G e Coca-Cola 2 L por R$ 81,00?",
   evidence: ["4 pedidos às sextas", "Horário consistente", "Mesma cesta e alteração", "Último pedido na sexta passada"],
   productIds: ["pizza-portuguesa-g", "pizza-siciliana-g", "bebida-coca-2l"],
@@ -185,6 +206,87 @@ const initialAudit = [
 
 const money = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" });
 
+const scheduleStatusLabels: Record<ScheduleStatus, string> = {
+  SCHEDULED: "Agendada",
+  SENDING: "Enviando",
+  SENT: "Enviada",
+  FAILED: "Falhou",
+  CANCELLED: "Cancelada",
+};
+
+function schedulePresentation(schedule: MessageSchedule) {
+  const simulated =
+    schedule.status === "SENT" && schedule.sentMessageId?.startsWith("simulated:");
+  return {
+    label: simulated ? "Simulada" : scheduleStatusLabels[schedule.status],
+    className: simulated ? "simulated" : schedule.status.toLowerCase(),
+  };
+}
+
+function saoPauloParts(date: Date) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: DEMO_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+  const value = (type: Intl.DateTimeFormatPartTypes) =>
+    Number(parts.find((part) => part.type === type)?.value ?? 0);
+  return {
+    year: value("year"),
+    month: value("month"),
+    day: value("day"),
+    hour: value("hour"),
+    minute: value("minute"),
+  };
+}
+
+function nextFridayAt1915(from = new Date()) {
+  const now = saoPauloParts(from);
+  const localDay = new Date(Date.UTC(now.year, now.month - 1, now.day));
+  let daysAhead = (5 - localDay.getUTCDay() + 7) % 7;
+  if (daysAhead === 0 && now.hour * 60 + now.minute >= 19 * 60 + 15) daysAhead = 7;
+  localDay.setUTCDate(localDay.getUTCDate() + daysAhead);
+  const year = localDay.getUTCFullYear();
+  const month = String(localDay.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(localDay.getUTCDate()).padStart(2, "0");
+  return new Date(`${year}-${month}-${day}T19:15:00-03:00`);
+}
+
+function toSaoPauloInput(date: Date) {
+  const parts = saoPauloParts(date);
+  return `${parts.year}-${String(parts.month).padStart(2, "0")}-${String(parts.day).padStart(2, "0")}T${String(parts.hour).padStart(2, "0")}:${String(parts.minute).padStart(2, "0")}`;
+}
+
+function suggestedScheduleInput(recommendation?: Recommendation) {
+  const supplied = recommendation?.suggestedSendAt ?? recommendation?.suggestedDispatchAt;
+  if (supplied) {
+    const parsed = new Date(supplied);
+    if (!Number.isNaN(parsed.getTime()) && parsed.getTime() > Date.now()) return toSaoPauloInput(parsed);
+  }
+  return toSaoPauloInput(nextFridayAt1915());
+}
+
+function saoPauloInputToIso(input: string) {
+  return new Date(`${input}:00-03:00`).toISOString();
+}
+
+function formatScheduleDate(iso: string) {
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return "horário inválido";
+  return new Intl.DateTimeFormat("pt-BR", {
+    timeZone: DEMO_TIMEZONE,
+    weekday: "short",
+    day: "2-digit",
+    month: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(parsed);
+}
+
 export function DemoConsole() {
   const [tab, setTab] = useState<Tab>("opportunities");
   const [topN, setTopN] = useState(5);
@@ -192,6 +294,11 @@ export function DemoConsole() {
   const [runState, setRunState] = useState<RunState>("idle");
   const [recommendation, setRecommendation] = useState(initialRecommendation);
   const [sent, setSent] = useState(false);
+  const [deliveryMode, setDeliveryMode] = useState<DeliveryMode>("scheduled");
+  const [scheduledForInput, setScheduledForInput] = useState(() => suggestedScheduleInput(initialRecommendation));
+  const [minimumScheduleInput] = useState(() => toSaoPauloInput(new Date(Date.now() + 300_000)));
+  const [scheduleState, setScheduleState] = useState<ScheduleState>("idle");
+  const [schedules, setSchedules] = useState<MessageSchedule[]>([]);
   const [confirmedOrder, setConfirmedOrder] = useState<{
     totalCents: number;
     items?: Array<{ name: string }>;
@@ -202,6 +309,29 @@ export function DemoConsole() {
   const selected = customers.find((customer) => customer.id === selectedId) ?? customers[0];
   const selectedMenu = useMemo(() => menu.filter((item) => recommendation.productIds.includes(item.id)), [recommendation]);
   const confirmed = Boolean(confirmedOrder);
+  const recommendationSchedule = schedules.find(
+    (schedule) => schedule.recommendationId === recommendation.id && schedule.status === "SCHEDULED",
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const loadSchedules = async () => {
+      try {
+        const response = await fetch("/api/schedules", { signal: controller.signal });
+        if (!response.ok) return;
+        const payload = (await response.json()) as { schedules?: MessageSchedule[] };
+        if (Array.isArray(payload.schedules)) setSchedules(payload.schedules);
+      } catch (error) {
+        if (error instanceof DOMException && error.name === "AbortError") return;
+      }
+    };
+    void loadSchedules();
+    const interval = window.setInterval(() => void loadSchedules(), 30_000);
+    return () => {
+      window.clearInterval(interval);
+      controller.abort();
+    };
+  }, []);
 
   const addAudit = (title: string, detail: string) => {
     const time = new Date().toLocaleTimeString("pt-BR", { hour12: false });
@@ -212,6 +342,8 @@ export function DemoConsole() {
     setRunState("running");
     setNotice(null);
     setSent(false);
+    setDeliveryMode("scheduled");
+    setScheduleState("idle");
     setConfirmedOrder(null);
     try {
       const response = await fetch("/api/nba", {
@@ -225,6 +357,7 @@ export function DemoConsole() {
       if (next) {
         setRecommendation(next);
         setSelectedId(next.customerId);
+        setScheduledForInput(suggestedScheduleInput(next));
       }
       setRunState("done");
       addAudit("NBA concluída pela IA", `${topN} clientes analisados · ${payload.mode === "openai" ? "OpenAI" : "modo de contingência"}`);
@@ -233,6 +366,7 @@ export function DemoConsole() {
       }
     } catch {
       setRecommendation(initialRecommendation);
+      setScheduledForInput(suggestedScheduleInput(initialRecommendation));
       setRunState("done");
       setNotice("A IA está indisponível; exibindo a última análise válida da demonstração.");
       addAudit("Contingência ativada", "Última recomendação válida preservada");
@@ -253,9 +387,55 @@ export function DemoConsole() {
       addAudit(payload.simulated ? "Mensagem exibida no simulador" : "Mensagem entregue no Telegram", `${selected.name} · ${recommendation.actionType}`);
       if (payload.simulated) setNotice("Telegram ainda não vinculado. A jornada segue no simulador integrado.");
     } catch {
-      setSent(true);
-      setNotice("Telegram ainda não configurado. A jornada segue no simulador integrado.");
-      addAudit("Mensagem exibida no simulador", `${selected.name} · canal Telegram pendente`);
+      setSent(false);
+      setNotice("A mensagem não foi enviada. Execute uma análise NBA válida e verifique a conexão do Telegram.");
+      addAudit("Falha no envio ao Telegram", `${selected.name} · nenhuma mensagem entregue`);
+    }
+  }
+
+  async function scheduleTelegramMessage() {
+    setNotice(null);
+    setScheduleState("saving");
+    let scheduledFor: string;
+    try {
+      scheduledFor = saoPauloInputToIso(scheduledForInput);
+      if (Date.parse(scheduledFor) <= Date.now()) {
+        throw new Error("Escolha um horário futuro para o disparo.");
+      }
+    } catch (error) {
+      setScheduleState("error");
+      setNotice(error instanceof Error ? error.message : "Horário de agendamento inválido.");
+      return;
+    }
+
+    try {
+      const response = await fetch("/api/schedules", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          recommendationId: recommendation.id,
+          scheduledFor,
+          timezone: DEMO_TIMEZONE,
+        }),
+      });
+      const payload = (await response.json()) as { schedule?: MessageSchedule; error?: string };
+      if (!response.ok || !payload.schedule) {
+        throw new Error(payload.error ?? "O agendamento não pôde ser salvo.");
+      }
+      setSchedules((current) => [
+        payload.schedule!,
+        ...current.filter((item) => item.id !== payload.schedule!.id),
+      ]);
+      setScheduleState("saved");
+      setNotice(`Disparo agendado para ${formatScheduleDate(payload.schedule.scheduledFor)}. A mensagem ainda não foi enviada.`);
+      addAudit(
+        "Disparo agendado no Telegram",
+        `${selected.name} · ${formatScheduleDate(payload.schedule.scheduledFor)} · aguardando envio`,
+      );
+    } catch (error) {
+      setScheduleState("error");
+      setNotice(error instanceof Error ? error.message : "O agendamento não pôde ser salvo.");
+      addAudit("Falha ao agendar disparo", `${selected.name} · nenhuma mensagem enviada`);
     }
   }
 
@@ -296,6 +476,9 @@ export function DemoConsole() {
     setRecommendation(initialRecommendation);
     setSelectedId(customers[0].id);
     setSent(false);
+    setDeliveryMode("scheduled");
+    setScheduledForInput(suggestedScheduleInput(initialRecommendation));
+    setScheduleState("idle");
     setConfirmedOrder(null);
     setNotice(null);
     setAudit(initialAudit);
@@ -318,7 +501,7 @@ export function DemoConsole() {
       <section className="workspace">
         <header className="workspace-header">
           <div><p className="kicker">Sexta-feira · 19h15</p><h1>{tab === "opportunities" ? "Próximas oportunidades" : tab === "customers" ? "Memória dos clientes" : tab === "menu" ? "Cardápio disponível" : "Trilha de decisões"}</h1></div>
-          <div className="header-actions"><span className="channel-status"><i /> Telegram {sent ? "ativo" : "pronto"}</span><button type="button" className="ghost-button" onClick={resetDemo}>Reiniciar demo</button></div>
+          <div className="header-actions"><span className="channel-status"><i /> Telegram {sent ? "ativo" : schedules.some((item) => item.status === "SCHEDULED") ? "agendado" : "pronto"}</span><button type="button" className="ghost-button" onClick={resetDemo}>Reiniciar demo</button></div>
         </header>
 
         {notice && <div className="notice" role="status"><span>i</span>{notice}</div>}
@@ -363,12 +546,44 @@ export function DemoConsole() {
                 <div className="ai-heading"><span className="ai-orb">✦</span><div><p className="eyebrow">NBA escolhida pela IA</p><h2>{recommendation.title}</h2></div><span className={`source-pill ${recommendation.mode === "openai" ? "real" : ""}`}>{recommendation.mode === "openai" ? "OpenAI" : "Demo"}</span></div>
                 <p className="rationale">{recommendation.rationale}</p>
                 <div className="evidence-stack"><p className="eyebrow">Evidências utilizadas</p>{recommendation.evidence.map((item) => <span key={item}>✓ {item}</span>)}</div>
+                <div className="delivery-planner">
+                  <div className="delivery-planner-heading"><div><p className="eyebrow">Execução da NBA</p><strong>Quando disparar a mensagem?</strong></div><span>{DEMO_TIMEZONE}</span></div>
+                  <div className="delivery-mode" role="group" aria-label="Momento do disparo">
+                    <button type="button" className={deliveryMode === "now" ? "active" : ""} onClick={() => setDeliveryMode("now")} disabled={Boolean(recommendationSchedule)}>Enviar agora</button>
+                    <button type="button" className={deliveryMode === "scheduled" ? "active" : ""} onClick={() => setDeliveryMode("scheduled")} disabled={Boolean(recommendationSchedule)}>Agendar</button>
+                  </div>
+                  {deliveryMode === "scheduled" && (
+                    <div className="schedule-picker">
+                      <div className="recommended-time"><span>✦</span><p><strong>Horário recomendado</strong>sexta, 19h15 · 55 min antes do pedido habitual</p></div>
+                      <label htmlFor="scheduled-for">Data e hora do disparo<input id="scheduled-for" type="datetime-local" value={scheduledForInput} min={minimumScheduleInput} onChange={(event) => { setScheduledForInput(event.target.value); setScheduleState("idle"); }} disabled={Boolean(recommendationSchedule)} /></label>
+                      <small>A recomendação fica na fila; agendar não significa que a mensagem já foi enviada.</small>
+                    </div>
+                  )}
+                </div>
                 <div className="telegram-card">
-                  <div className="telegram-top"><span>Telegram</span><small>agora</small></div>
+                  <div className="telegram-top"><span>Prévia no Telegram</span><small>{deliveryMode === "now" ? "envio imediato" : "aguardará o horário"}</small></div>
                   <p>{recommendation.message}</p>
                   <div className="telegram-buttons"><button type="button" onClick={confirmOrder} disabled={!sent || confirmed}>{confirmed ? "✓ Pedido confirmado" : "Confirmar pedido"}</button><button type="button" disabled={!sent || confirmed}>Quero alterar</button><button type="button" disabled={!sent || confirmed}>Hoje não</button></div>
                 </div>
-                {confirmed ? <div className="success-card"><span>✓</span><div><strong>Pedido criado</strong><p>{confirmedOrder?.items?.map((item) => item.name).join(" + ") || selectedMenu.map((item) => item.name).join(" + ") || selected.habitualOrder} · {money.format((confirmedOrder?.totalCents ?? recommendation.totalCents ?? 0) / 100)}</p></div></div> : <button className="send-button full" type="button" onClick={sendToTelegram} disabled={sent || recommendation.actionType === "NO_ACTION"}>{recommendation.actionType === "NO_ACTION" ? "Nenhum envio recomendado" : sent ? "✓ Mensagem enviada" : "Aprovar e enviar no Telegram"}</button>}
+                {confirmed ? (
+                  <div className="success-card"><span>✓</span><div><strong>Pedido criado</strong><p>{confirmedOrder?.items?.map((item) => item.name).join(" + ") || selectedMenu.map((item) => item.name).join(" + ") || selected.habitualOrder} · {money.format((confirmedOrder?.totalCents ?? recommendation.totalCents ?? 0) / 100)}</p></div></div>
+                ) : deliveryMode === "scheduled" ? (
+                  recommendationSchedule ? (
+                    <div className="schedule-confirmation"><span>◷</span><div><strong>Disparo agendado</strong><p>{formatScheduleDate(recommendationSchedule.scheduledFor)} · aguardando envio</p></div><b>Agendada</b></div>
+                  ) : (
+                    <button className="send-button full" type="button" onClick={scheduleTelegramMessage} disabled={scheduleState === "saving" || recommendation.actionType === "NO_ACTION"}>{recommendation.actionType === "NO_ACTION" ? "Nenhum disparo recomendado" : scheduleState === "saving" ? <><span className="spinner" /> Salvando agendamento…</> : "Aprovar e agendar no Telegram"}</button>
+                  )
+                ) : (
+                  <button className="send-button full" type="button" onClick={sendToTelegram} disabled={sent || Boolean(recommendationSchedule) || recommendation.actionType === "NO_ACTION"}>{recommendation.actionType === "NO_ACTION" ? "Nenhum envio recomendado" : sent ? "✓ Mensagem enviada" : "Aprovar e enviar agora"}</button>
+                )}
+                {schedules.length > 0 && (
+                  <div className="schedule-queue">
+                    <div><p className="eyebrow">Fila de disparos</p><span>{schedules.filter((item) => item.status === "SCHEDULED").length} aguardando</span></div>
+                    {schedules.slice(0, 3).map((schedule) => (
+                      <article key={schedule.id}><i className={schedulePresentation(schedule).className} /><p><strong>{formatScheduleDate(schedule.scheduledFor)}</strong><span>{schedule.recommendationId}</span></p><b>{schedulePresentation(schedule).label}</b></article>
+                    ))}
+                  </div>
+                )}
               </section>
             </div>
           </>

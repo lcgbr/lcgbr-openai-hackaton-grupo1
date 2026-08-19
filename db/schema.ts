@@ -251,6 +251,35 @@ export const recommendations = sqliteTable(
   ],
 );
 
+export const messageSchedules = sqliteTable(
+  "message_schedules",
+  {
+    id: text("id").primaryKey(),
+    recommendationId: text("recommendation_id")
+      .notNull()
+      .references(() => recommendations.id, { onDelete: "restrict" }),
+    customerId: text("customer_id")
+      .notNull()
+      .references(() => customers.id, { onDelete: "cascade" }),
+    channel: text("channel").notNull().default("TELEGRAM"),
+    scheduledFor: text("scheduled_for").notNull(),
+    timezone: text("timezone").notNull().default("America/Sao_Paulo"),
+    status: text("status").notNull().default("SCHEDULED"),
+    messageSnapshot: text("message_snapshot").notNull(),
+    attempts: integer("attempts").notNull().default(0),
+    lastError: text("last_error"),
+    sentMessageId: text("sent_message_id"),
+    sentAt: text("sent_at"),
+    createdAt: timestamp("created_at"),
+    updatedAt: timestamp("updated_at"),
+  },
+  (table) => [
+    index("message_schedules_due_idx").on(table.status, table.scheduledFor),
+    index("message_schedules_recommendation_idx").on(table.recommendationId),
+    index("message_schedules_customer_idx").on(table.customerId, table.createdAt),
+  ],
+);
+
 export const auditEvents = sqliteTable(
   "audit_events",
   {
@@ -272,6 +301,12 @@ export const auditEvents = sqliteTable(
   ],
 );
 
+export const integrationCursors = sqliteTable("integration_cursors", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+  updatedAt: timestamp("updated_at"),
+});
+
 export type CustomerRow = typeof customers.$inferSelect;
 export type NewCustomerRow = typeof customers.$inferInsert;
 export type ChannelIdentityRow = typeof channelIdentities.$inferSelect;
@@ -283,4 +318,6 @@ export type OrderItemRow = typeof orderItems.$inferSelect;
 export type EngagementSnapshotRow = typeof engagementSnapshots.$inferSelect;
 export type NbaRunRow = typeof nbaRuns.$inferSelect;
 export type RecommendationRow = typeof recommendations.$inferSelect;
+export type MessageScheduleRow = typeof messageSchedules.$inferSelect;
 export type AuditEventRow = typeof auditEvents.$inferSelect;
+export type IntegrationCursorRow = typeof integrationCursors.$inferSelect;

@@ -13,6 +13,18 @@ export async function POST(request: Request) {
       { status: 503 },
     );
   }
+  if (config.updateMode !== "webhook") {
+    return Response.json(
+      { ok: false, error: "telegram_polling_mode" },
+      { status: 409 },
+    );
+  }
+  if (!config.webhookSecret) {
+    return Response.json(
+      { ok: false, error: "telegram_webhook_secret_not_configured" },
+      { status: 503 },
+    );
+  }
 
   const runtime = getTelegramRuntime();
   return handleTelegramWebhookRequest(request, {
