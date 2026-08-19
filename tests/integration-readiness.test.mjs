@@ -76,6 +76,7 @@ test("o modo privado do Telegram usa polling durável e vincula o chat da demo",
   const pollRoute = read("app/api/telegram/poll/route.ts");
   const repository = read("lib/data/d1-repository.ts");
   const demoApplication = read("lib/telegram/demo-application.ts");
+  const customerReplyService = read("lib/ai/customer-reply-service.ts");
   const worker = read("worker/index.ts");
   const wrangler = read("wrangler.jsonc");
 
@@ -100,6 +101,13 @@ test("o modo privado do Telegram usa polling durável e vincula o chat da demo",
   assert.match(repository, /telegram-live-/);
   assert.match(demoApplication, /demoCustomerKey\s*===\s*["']herman["']/);
   assert.match(demoApplication, /linkLiveTelegramIdentity/);
+  assert.match(demoApplication, /getCustomerMemoryByTelegramIdentity/);
+  assert.match(demoApplication, /generateCustomerReply/);
+  assert.match(demoApplication, /recordTelegramConversationEvent/);
+  assert.match(customerReplyService, /api\.openai\.com\/v1\/responses/);
+  assert.match(customerReplyService, /purchaseHistory/);
+  assert.match(customerReplyService, /json_schema/);
+  assert.match(customerReplyService, /store:\s*false/);
 
   assert.match(worker, /async scheduled\(/);
   assert.match(worker, /\/api\/telegram\/poll/);

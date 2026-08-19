@@ -65,6 +65,12 @@ export async function POST(request: Request) {
         ],
       },
     });
+    if (!delivery.linkedChatId && config.demoChatId) {
+      await persistFallbackChatLink(
+        delivery.customerId,
+        config.demoChatId,
+      );
+    }
 
     return Response.json({
       delivered: true,
@@ -85,6 +91,23 @@ export async function POST(request: Request) {
       },
       { status: 502 },
     );
+  }
+}
+
+async function persistFallbackChatLink(customerId: string, chatId: string) {
+  try {
+    const { linkLiveTelegramIdentity } = await import(
+      "@/lib/data/d1-repository"
+    );
+    await linkLiveTelegramIdentity({
+      customerId,
+      externalUserId: chatId,
+      externalChatId: chatId,
+    });
+  } catch (error) {
+    // Delivery already succeeded; a temporary persistence failure must not
+    // report the Telegram message as failed.
+    console.warn("Could not persist fallback Telegram chat link", error);
   }
 }
 

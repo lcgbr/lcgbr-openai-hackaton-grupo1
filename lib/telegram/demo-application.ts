@@ -1,16 +1,13 @@
-import { DEMO_EVENTS } from "@/lib/data/seed";
+import { generateCustomerReply } from "@/lib/ai";
 import type { TelegramApplication } from "./application";
 
 const CALLBACK_ID_PATTERN = /^[A-Za-z0-9_-]{1,56}$/;
 const HERMAN_ID = "cust-herman";
 
 export function createDemoTelegramApplication(): TelegramApplication {
-  const linkedHermanChats = new Set<number>();
-
   return {
     async onStart({ message, demoCustomerKey }) {
       if (demoCustomerKey === "herman") {
-        linkedHermanChats.add(message.chat.id);
         await persistHermanTelegramLink(message);
         return {
           replies: [
@@ -29,42 +26,111 @@ export function createDemoTelegramApplication(): TelegramApplication {
       };
     },
 
-    async onText({ message }) {
-      const text = message.text?.trim().toLocaleLowerCase("pt-BR") ?? "";
-      const isHermanDemo =
-        linkedHermanChats.has(message.chat.id) || text.includes("de sempre");
-      if (!isHermanDemo) {
+    async onText({ update, message }) {
+      const text = message.text?.trim() ?? "";
+      if (!text) return;
+
+      try {
+        const {
+          ensureDemoSeeded,
+          getCustomerMemoryByTelegramIdentity,
+          recordTelegramConversationEvent,
+        } = await import("@/lib/data/d1-repository");
+        await ensureDemoSeeded();
+        const memory = await getCustomerMemoryByTelegramIdentity({
+          externalUserId: String(message.from?.id ?? message.chat.id),
+          externalChatId: String(message.chat.id),
+          username: message.from?.username ?? message.chat.username ?? null,
+        });
+
+        if (!memory) {
+          return {
+            replies: [
+              {
+                text: "Ainda não consegui identificar seu cadastro neste Telegram. Abra novamente o link de atendimento enviado pela pizzaria e toque em Iniciar.",
+              },
+            ],
+          };
+        }
+
+        const generated = await generateCustomerReply({
+          customer: {
+            id: memory.id,
+            displayName: memory.displayName,
+          },
+          facts: memory.facts
+            .filter((fact) => fact.status === "ACTIVE")
+            .map((fact) => ({
+              type: fact.type,
+              value: fact.value,
+              valueText: fact.valueText,
+            })),
+          orders: memory.orders.map((order) => ({
+            id: order.id,
+            status: order.status,
+            totalCents: order.totalCents,
+            placedAt: order.placedAt,
+            addressLabel: order.addressLabel,
+            items: order.items.map((item) => ({
+              name: item.nameSnapshot,
+              quantity: item.quantity,
+              unitPriceCents: item.unitPriceCents,
+              customizations: item.customizations,
+            })),
+          })),
+          recentEvents: memory.events
+            .filter(
+              (event) =>
+                event.type === "MESSAGE_INBOUND" ||
+                event.type === "MESSAGE_OUTBOUND",
+            )
+            .map((event) => ({
+              type: event.type,
+              occurredAt: event.occurredAt,
+              payload: event.payload,
+            })),
+          customerMessage: text,
+        });
+
+        await Promise.all([
+          recordTelegramConversationEvent({
+            customerId: memory.id,
+            updateId: update.update_id,
+            direction: "inbound",
+            text,
+          }),
+          recordTelegramConversationEvent({
+            customerId: memory.id,
+            updateId: update.update_id,
+            direction: "outbound",
+            text: generated.text,
+            metadata: {
+              aiSource: generated.metadata.source,
+              model: generated.metadata.model,
+              responseId: generated.metadata.responseId,
+              inputTokens: generated.metadata.inputTokens,
+              outputTokens: generated.metadata.outputTokens,
+            },
+          }),
+        ]);
+
         return {
           replies: [
             {
-              text: "Mensagem recebida. Neste protótipo, inicie pelo link demo_herman para testar um perfil já conhecido.",
+              text: generated.text,
+            },
+          ],
+        };
+      } catch (error) {
+        console.error("Telegram customer service failed", error);
+        return {
+          replies: [
+            {
+              text: "Recebi sua mensagem, mas não consegui consultar seu histórico agora. Tente novamente em instantes, por favor.",
             },
           ],
         };
       }
-
-      const recommendationId = await persistHermanReactiveRecommendation();
-      return {
-        replies: [
-          {
-            text: "Oi, Herman! Quer repetir ½ Portuguesa G sem cebola, ½ Siciliana G e Coca-Cola 2 L por R$ 81,00? Entrega em Casa — final 42.",
-            replyMarkup: {
-              inline_keyboard: [
-                [
-                  {
-                    text: "Confirmar pedido",
-                    callback_data: `confirm:${recommendationId}`,
-                  },
-                ],
-                [
-                  { text: "Quero alterar", callback_data: `alter:${recommendationId}` },
-                  { text: "Hoje não", callback_data: `decline:${recommendationId}` },
-                ],
-              ],
-            },
-          },
-        ],
-      };
     },
 
     async onCallbackQuery({ callbackQuery }) {
@@ -153,54 +219,6 @@ async function persistHermanTelegramLink(
     // Linking must never prevent Telegram from acknowledging /start. The user
     // can retry once D1 is available.
     console.warn("Telegram demo chat link not persisted", error);
-  }
-}
-
-async function persistHermanReactiveRecommendation() {
-  const fallbackId = "demo-herman";
-  try {
-    const {
-      ensureDemoSeeded,
-      recordNbaRun,
-      recordRecommendation,
-    } = await import("@/lib/data/d1-repository");
-    await ensureDemoSeeded();
-    const runId = `nba-run-${crypto.randomUUID()}`;
-    const recommendationId = `rec-${crypto.randomUUID()}`;
-    const evidenceEventIds = DEMO_EVENTS
-      .filter((event) => event.customerId === HERMAN_ID)
-      .sort((left, right) => Date.parse(right.occurredAt) - Date.parse(left.occurredAt))
-      .slice(0, 3)
-      .map((event) => event.id);
-    await recordNbaRun({
-      id: runId,
-      topN: 1,
-      model: "reactive-memory-v1",
-      source: "deterministic_fallback",
-      status: "COMPLETED",
-      metadata: { channel: "TELEGRAM", flow: "reactive_personalization" },
-    });
-    await recordRecommendation({
-      id: recommendationId,
-      customerId: HERMAN_ID,
-      nbaRunId: runId,
-      actionType: "REPEAT_ORDER",
-      targetOrderId: "order-herman-04",
-      productIds: [
-        "pizza-portuguesa-g",
-        "pizza-siciliana-g",
-        "bebida-coca-2l",
-      ],
-      evidenceEventIds,
-      timing: "NOW",
-      rationale: "O cliente pediu explicitamente o pedido habitual já identificado no histórico.",
-      message: "Repetir pedido habitual de sexta por R$ 81,00.",
-      status: "APPROVED",
-    });
-    return recommendationId;
-  } catch (error) {
-    console.warn("Telegram reactive recommendation not persisted", error);
-    return fallbackId;
   }
 }
 

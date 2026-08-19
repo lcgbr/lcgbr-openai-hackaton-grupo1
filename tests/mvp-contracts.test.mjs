@@ -49,6 +49,9 @@ const aiContracts = loadTypeScriptModule("lib/ai/contracts.ts");
 const aiValidation = loadTypeScriptModule("lib/ai/validation.ts");
 const safeMessage = loadTypeScriptModule("lib/ai/safe-message.ts");
 const nbaService = loadTypeScriptModule("lib/ai/nba-service.ts");
+const customerReplyService = loadTypeScriptModule(
+  "lib/ai/customer-reply-service.ts",
+);
 
 test("a fixture canônica é sintética, determinística e referencialmente íntegra", () => {
   assert.equal(seed.DEMO_CUSTOMERS.length, 12);
@@ -208,6 +211,103 @@ test("a NBA real usa Structured Outputs sem acessar a rede no teste", async () =
   assert.equal(requestBody.text.format.type, "json_schema");
   assert.equal(requestBody.text.format.strict, true);
   assert.equal(requestBody.text.format.schema.additionalProperties, false);
+  const prompt = JSON.parse(requestBody.input);
+  assert.equal(prompt.customerContext.profile.customer.id, input.customer.id);
+  assert.deepEqual(prompt.customerContext.purchaseHistory, input.orders);
+  assert.deepEqual(prompt.customerContext.recentEvents, input.events);
+});
+
+test("o atendimento do Telegram envia histórico canônico à OpenAI", async () => {
+  const input = {
+    customer: { id: "cust-herman", displayName: "Herman Costa" },
+    facts: [{ type: "PREFERENCE", value: "Portuguesa sem cebola" }],
+    orders: [
+      {
+        id: "order-herman-04",
+        status: "DELIVERED",
+        totalCents: 8100,
+        placedAt: "2026-08-14T22:00:00.000Z",
+        items: [
+          {
+            name: "Portuguesa G",
+            quantity: 1,
+            unitPriceCents: 6900,
+            customizations: { remove: "cebola" },
+          },
+        ],
+      },
+    ],
+    recentEvents: [],
+    customerMessage: "Qual foi meu último pedido?",
+  };
+  let requestBody;
+  const result = await customerReplyService.generateCustomerReply(input, {
+    apiKey: "test-key-never-sent",
+    model: "gpt-test",
+    fetchImpl: async (_url, init) => {
+      requestBody = JSON.parse(init.body);
+      return Response.json({
+        id: "resp_customer_001",
+        output: [
+          {
+            content: [
+              {
+                type: "output_text",
+                text: JSON.stringify({
+                  reply: "Oi, Herman! Seu último pedido foi uma Portuguesa G sem cebola.",
+                }),
+              },
+            ],
+          },
+        ],
+        usage: { input_tokens: 80, output_tokens: 18 },
+      });
+    },
+  });
+
+  const prompt = JSON.parse(requestBody.input);
+  assert.equal(result.metadata.source, "openai");
+  assert.equal(result.metadata.responseId, "resp_customer_001");
+  assert.match(result.text, /Portuguesa G sem cebola/);
+  assert.equal(prompt.customerData.customer.id, input.customer.id);
+  assert.equal(prompt.customerData.purchaseHistory[0].id, input.orders[0].id);
+  assert.equal(prompt.customerMessage, input.customerMessage);
+  assert.equal(requestBody.store, false);
+  assert.equal(requestBody.text.format.type, "json_schema");
+  assert.equal(requestBody.text.format.strict, true);
+});
+
+test("o atendimento mantém resposta útil se a OpenAI ficar indisponível", async () => {
+  const result = await customerReplyService.generateCustomerReply(
+    {
+      customer: { id: "cust-herman", displayName: "Herman Costa" },
+      facts: [],
+      orders: [
+        {
+          id: "order-herman-04",
+          status: "DELIVERED",
+          totalCents: 8100,
+          placedAt: "2026-08-14T22:00:00.000Z",
+          items: [
+            {
+              name: "Portuguesa G",
+              quantity: 1,
+              unitPriceCents: 6900,
+            },
+          ],
+        },
+      ],
+      recentEvents: [],
+      customerMessage: "Oi",
+    },
+    { apiKey: "" },
+  );
+
+  assert.equal(result.metadata.source, "deterministic_fallback");
+  assert.equal(result.metadata.fallbackReason, "missing_api_key");
+  assert.match(result.text, /Herman/);
+  assert.match(result.text, /Portuguesa G/);
+  assert.match(result.text, /81,00/);
 });
 
 test("o schema persiste memória e não introduz estoque ou consentimento", () => {

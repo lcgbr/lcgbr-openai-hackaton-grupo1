@@ -176,6 +176,126 @@ export interface CustomerMemory extends CustomerRow {
   latestEngagement?: EngagementSnapshotRow;
 }
 
+export interface TelegramCustomerIdentityInput {
+  externalUserId: string;
+  externalChatId: string;
+  username?: string | null;
+}
+
+/** Resolves a Telegram sender to the durable customer profile linked to it. */
+export async function getCustomerMemoryByTelegramIdentity(
+  input: TelegramCustomerIdentityInput,
+  database: AppDatabase = getDb(),
+): Promise<CustomerMemory | undefined> {
+  const candidates = [
+    { field: channelIdentities.externalUserId, value: input.externalUserId },
+    { field: channelIdentities.externalChatId, value: input.externalChatId },
+    ...(input.username
+      ? [{ field: channelIdentities.username, value: input.username }]
+      : []),
+  ];
+
+  let identity: ChannelIdentityRow | undefined;
+  for (const candidate of candidates) {
+    [identity] = await database
+      .select()
+      .from(channelIdentities)
+      .where(
+        and(
+          eq(channelIdentities.channel, "TELEGRAM"),
+          eq(candidate.field, candidate.value),
+        ),
+      )
+      .orderBy(desc(channelIdentities.linkedAt))
+      .limit(1);
+    if (identity) break;
+  }
+  if (!identity) return undefined;
+
+  const [customer, identities, facts, eventRows, orderRows] = await Promise.all([
+    database
+      .select()
+      .from(customers)
+      .where(eq(customers.id, identity.customerId))
+      .limit(1),
+    database
+      .select()
+      .from(channelIdentities)
+      .where(eq(channelIdentities.customerId, identity.customerId)),
+    database
+      .select()
+      .from(profileFacts)
+      .where(eq(profileFacts.customerId, identity.customerId)),
+    database
+      .select()
+      .from(events)
+      .where(eq(events.customerId, identity.customerId))
+      .orderBy(desc(events.occurredAt))
+      .limit(30),
+    database
+      .select()
+      .from(orders)
+      .where(eq(orders.customerId, identity.customerId))
+      .orderBy(desc(orders.placedAt))
+      .limit(12),
+  ]);
+  if (!customer[0]) return undefined;
+
+  const itemRows = orderRows.length
+    ? await database
+        .select()
+        .from(orderItems)
+        .where(inArray(orderItems.orderId, orderRows.map((order) => order.id)))
+    : [];
+  const [latestEngagement] = await database
+    .select()
+    .from(engagementSnapshots)
+    .where(eq(engagementSnapshots.customerId, identity.customerId))
+    .orderBy(desc(engagementSnapshots.calculatedAt))
+    .limit(1);
+
+  return {
+    ...customer[0],
+    identities,
+    facts,
+    events: eventRows,
+    orders: orderRows.map((order) => ({
+      ...order,
+      items: itemRows.filter((item) => item.orderId === order.id),
+    })),
+    latestEngagement,
+  };
+}
+
+export async function recordTelegramConversationEvent(
+  input: {
+    customerId: string;
+    updateId: number;
+    direction: "inbound" | "outbound";
+    text: string;
+    metadata?: Record<string, unknown>;
+  },
+  database: AppDatabase = getDb(),
+) {
+  const occurredAt = nowIso();
+  const externalId = `telegram:${input.updateId}:${input.direction}`;
+  const [saved] = await database
+    .insert(events)
+    .values({
+      id: `event-${externalId}`,
+      customerId: input.customerId,
+      type: input.direction === "inbound" ? "MESSAGE_INBOUND" : "MESSAGE_OUTBOUND",
+      source: "TELEGRAM",
+      externalId,
+      payload: { text: input.text, ...input.metadata },
+      occurredAt,
+      createdAt: occurredAt,
+    })
+    .onConflictDoNothing()
+    .returning();
+  return saved;
+}
+
 export interface RankingEntry {
   rank: number;
   customerId: string;
